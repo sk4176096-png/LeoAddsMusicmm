@@ -77,7 +77,6 @@ def _build_system_prompt(bot_name: str, group_title: str) -> str:
 
 async def fetch_gemini_reply(prompt_text: str, system_prompt: str, api_key: str) -> str:
     base_url = "https://generativelanguage.googleapis.com/v1beta"
-    # Always try gemini-3.5-flash-lite first (confirmed active)
     models = ["models/gemini-3.5-flash-lite"]
     last_err = None
     async with httpx.AsyncClient(timeout=15.0) as client:
@@ -134,22 +133,14 @@ async def fetch_groq_reply(prompt_text: str, system_prompt: str, api_key: str) -
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    models = ["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "qwen/qwen3-32b"]
+    models = [
+        "llama-3.3-70b-versatile",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "qwen/qwen3-32b",
+        "openai/gpt-oss-20b",
+    ]
     last_err = None
     async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            m_resp = await client.get(f"{base_url}/models", headers=headers)
-            if m_resp.status_code == 200:
-                available = [
-                    m["id"]
-                    for m in m_resp.json().get("data", [])
-                    if "whisper" not in m["id"].lower() and "guard" not in m["id"].lower()
-                ]
-                if available:
-                    models = available[:4]
-        except Exception:
-            pass
-
         for model in models:
             try:
                 payload = {
@@ -212,7 +203,7 @@ async def generate_human_ai_reply(
             LAST_AI_ERROR = f"Gemini Error: {e}"
             logger.error(LAST_AI_ERROR)
 
-    # 2. Fallback to Groq if Gemini fails
+    # 2. Fallback to Groq chat models
     if groq_key:
         try:
             ans = await fetch_groq_reply(prompt_text, system_prompt, groq_key)
