@@ -3,8 +3,7 @@ import logging
 import os
 import random
 import time
-from collections import deque
-from typing import Deque, Dict, List
+from typing import Dict, List
 import httpx
 from pyrogram import Client, filters
 from pyrogram.enums import ChatAction, ChatType
@@ -15,7 +14,7 @@ from core.accounts import db
 logger = logging.getLogger("LeoMultiIDManager")
 
 LAST_REPLY_AT: Dict[tuple, float] = {}
-GROUP_MEMORY: Dict[int, Deque[str]] = {}
+LAST_GROUP_REPLY_AT: Dict[int, float] = {}
 LAST_FALLBACK: Dict[int, str] = {}
 LAST_AI_ERROR: str = ""
 
@@ -49,12 +48,12 @@ def get_clean_gemini_key() -> str:
 def get_ai_engine_status() -> str:
     groq_ok = bool(get_clean_groq_key())
     gemini_ok = bool(get_clean_gemini_key())
-    if groq_ok and gemini_ok:
-        return "Groq + Gemini 3.5 Flash-Lite Real AI"
-    if groq_ok:
-        return "Groq Llama 3.3 Real AI"
+    if gemini_ok and groq_ok:
+        return "Gemini 3.5 Flash-Lite + Groq Real AI"
     if gemini_ok:
         return "Gemini 3.5 Flash-Lite Real AI"
+    if groq_ok:
+        return "Groq Real AI"
     return "No AI Key Set!"
 
 
@@ -72,45 +71,8 @@ def _build_system_prompt(bot_name: str, group_title: str) -> str:
         "2. Hamesha Hinglish (Roman Hindi + English mix) mein baat karo jaise normal Indian dost Telegram par chat karte hain (jaise: 'haan bhai', 'kya scene hai', 'sahi hai yaar', 'mast', 'arre', 'badhiya').\n"
         "3. Kabhi bhi yeh mat bolna ki tum AI, bot, assistant ya language model ho. Agar koi pooche 'bot ho kya?' toh mazak mein bolo 'nahi bhai insaan hi hoon, kya hua?'.\n"
         "4. Formal greeting, bullet points, ya 'Main aapki kaise madad kar sakta hoon' jaise robotic sentences bilkul mat likhna.\n"
-        "5. Har baar alag aur natural jawab do jo user ke message se directly juda ho."
+        "5. Har baar alag aur natural jawab do jo pichli chat aur user ke message se directly juda ho."
     )
-
-
-async def fetch_groq_reply(prompt_text: str, system_prompt: str, api_key: str) -> str:
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
-    last_err = None
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        for model in models:
-            try:
-                payload = {
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt_text},
-                    ],
-                    "temperature": 0.9,
-                    "max_tokens": 90,
-                }
-                resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code != 200:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                data = resp.json()
-                choices = data.get("choices", [])
-                if choices:
-                    text = choices[0].get("message", {}).get("content", "").strip()
-                    if text:
-                        return text
-            except Exception as e:
-                last_err = e
-                continue
-    if last_err:
-        raise last_err
-    return ""
 
 
 async def fetch_gemini_reply(prompt_text: str, system_prompt: str, api_key: str) -> str:
@@ -148,6 +110,56 @@ async def fetch_gemini_reply(prompt_text: str, system_prompt: str, api_key: str)
     return ""
 
 
+async def fetch_groq_reply(prompt_text: str, system_prompt: str, api_key: str) -> str:
+    base_url = "https://api.groq.com/openai/v1"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    models = ["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "qwen/qwen3-32b"]
+    last_err = None
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            m_resp = await client.get(f"{base_url}/models", headers=headers)
+            if m_resp.status_code == 200:
+                available = [
+                    m["id"]
+                    for m in m_resp.json().get("data", [])
+                    if "whisper" not in m["id"].lower() and "guard" not in m["id"].lower()
+                ]
+                if available:
+                    models = available[:4]
+        except Exception:
+            pass
+
+        for model in models:
+            try:
+                payload = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": prompt_text},
+                    ],
+                    "temperature": 0.9,
+                    "max_tokens": 90,
+                }
+                resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                data = resp.json()
+                choices = data.get("choices", [])
+                if choices:
+                    text = choices[0].get("message", {}).get("content", "").strip()
+                    if text:
+                        return text
+            except Exception as e:
+                last_err = e
+                continue
+    if last_err:
+        raise last_err
+    return ""
+
+
 async def generate_human_ai_reply(
     history: List[str],
     sender_name: str,
@@ -159,27 +171,17 @@ async def generate_human_ai_reply(
 ) -> str:
     global LAST_AI_ERROR
     system_prompt = _build_system_prompt(bot_name, group_title)
-    recent_chat = "\n".join(history[-8:])
+    recent_chat = "\n".join(history[-10:])
     reply_note = f"(Is message par reply kiya gaya hai: '{replied_context}')\n" if replied_context else ""
     prompt_text = (
-        f"Group ki recent chat:\n{recent_chat}\n\n"
+        f"Group ki recorded recent chat:\n{recent_chat}\n\n"
         f"{reply_note}"
         f"Ab {sender_name} ne likha: \"{user_text}\"\n"
         f"{bot_name} bankar ek natural chhota reply likho:"
     )
 
-    groq_key = get_clean_groq_key()
     gemini_key = get_clean_gemini_key()
-
-    if groq_key:
-        try:
-            ans = await fetch_groq_reply(prompt_text, system_prompt, groq_key)
-            if ans:
-                LAST_AI_ERROR = ""
-                return ans
-        except Exception as e:
-            LAST_AI_ERROR = f"Groq Error: {e}"
-            logger.error(LAST_AI_ERROR)
+    groq_key = get_clean_groq_key()
 
     if gemini_key:
         try:
@@ -189,6 +191,16 @@ async def generate_human_ai_reply(
                 return ans
         except Exception as e:
             LAST_AI_ERROR = f"Gemini Error: {e}"
+            logger.error(LAST_AI_ERROR)
+
+    if groq_key:
+        try:
+            ans = await fetch_groq_reply(prompt_text, system_prompt, groq_key)
+            if ans:
+                LAST_AI_ERROR = ""
+                return ans
+        except Exception as e:
+            LAST_AI_ERROR = f"Groq Error: {e}"
             logger.error(LAST_AI_ERROR)
 
     if not groq_key and not gemini_key:
@@ -203,7 +215,7 @@ async def generate_human_ai_reply(
 
 def attach_assistant_handlers(client: Client, assistant_id: int, assistant_name: str) -> None:
     """
-    Attaches auto group-discovery and realistic human-like AI group chat handlers.
+    Attaches auto group-discovery, permanent MongoDB chat recording, and realistic human AI replies.
     """
 
     @client.on_message(filters.group & ~filters.me, group=10)
@@ -224,8 +236,8 @@ def attach_assistant_handlers(client: Client, assistant_id: int, assistant_name:
             else "Member"
         )
 
-        mem = GROUP_MEMORY.setdefault(chat.id, deque(maxlen=12))
-        mem.append(f"{sender_name}: {message.text}")
+        # Permanently record every group message in MongoDB/JSON
+        history = await db.append_chat_message(chat.id, f"{sender_name}: {message.text}")
 
         if not await db.get_auto_chat():
             return
@@ -237,22 +249,26 @@ def attach_assistant_handlers(client: Client, assistant_id: int, assistant_name:
         )
         is_mentioned = assistant_name.lower() in message.text.lower()
 
-        if not (is_replied_to_me or is_mentioned or random.random() < 0.45):
+        now = time.time()
+        if not is_replied_to_me and (now - LAST_GROUP_REPLY_AT.get(chat.id, 0.0) < 3.0):
             return
 
-        now = time.time()
+        if not (is_replied_to_me or is_mentioned or random.random() < 0.50):
+            return
+
         key = (assistant_id, chat.id)
         if not is_replied_to_me and (now - LAST_REPLY_AT.get(key, 0.0) < config.CHAT_COOLDOWN):
             return
 
         LAST_REPLY_AT[key] = now
+        LAST_GROUP_REPLY_AT[chat.id] = now
 
         replied_context = ""
         if message.reply_to_message and message.reply_to_message.text:
             replied_context = message.reply_to_message.text[:120]
 
         reply_text = await generate_human_ai_reply(
-            history=list(mem),
+            history=history,
             sender_name=sender_name,
             user_text=message.text,
             bot_name=assistant_name,
@@ -270,6 +286,6 @@ def attach_assistant_handlers(client: Client, assistant_id: int, assistant_name:
             typing_delay = min(3.5, max(1.0, len(reply_text) * 0.05))
             await asyncio.sleep(typing_delay)
             await message.reply_text(reply_text)
-            mem.append(f"{assistant_name}: {reply_text}")
+            await db.append_chat_message(chat.id, f"{assistant_name}: {reply_text}")
         except Exception as e:
             logger.debug(f"Auto-chat skipped in {chat.id}: {e}")
