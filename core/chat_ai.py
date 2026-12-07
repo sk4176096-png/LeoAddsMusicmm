@@ -48,12 +48,12 @@ def get_clean_gemini_key() -> str:
 def get_ai_engine_status() -> str:
     groq_ok = bool(get_clean_groq_key())
     gemini_ok = bool(get_clean_gemini_key())
-    if groq_ok and gemini_ok:
-        return "Groq + Gemini Auto Real AI"
+    if gemini_ok and groq_ok:
+        return "Gemini 3.5 Flash-Lite + Groq Real AI"
+    if gemini_ok:
+        return "Gemini 3.5 Flash-Lite Real AI"
     if groq_ok:
         return "Groq Real AI"
-    if gemini_ok:
-        return "Gemini Auto Real AI"
     return "No AI Key Set!"
 
 
@@ -73,6 +73,59 @@ def _build_system_prompt(bot_name: str, group_title: str) -> str:
         "4. Formal greeting, bullet points, ya 'Main aapki kaise madad kar sakta hoon' jaise robotic sentences bilkul mat likhna.\n"
         "5. Har baar alag aur natural jawab do jo pichli chat aur user ke message se directly juda ho."
     )
+
+
+async def fetch_gemini_reply(prompt_text: str, system_prompt: str, api_key: str) -> str:
+    base_url = "https://generativelanguage.googleapis.com/v1beta"
+    # Always try gemini-3.5-flash-lite first (confirmed active)
+    models = ["models/gemini-3.5-flash-lite"]
+    last_err = None
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            list_resp = await client.get(f"{base_url}/models?key={api_key}")
+            if list_resp.status_code == 200:
+                for m in list_resp.json().get("models", []):
+                    name = m.get("name", "")
+                    methods = m.get("supportedGenerationMethods", [])
+                    if (
+                        "generateContent" in methods
+                        and "flash" in name.lower()
+                        and "2.5" not in name
+                        and "2.0" not in name
+                        and "1.5" not in name
+                        and name not in models
+                    ):
+                        models.append(name)
+        except Exception:
+            pass
+
+        for model in models[:4]:
+            try:
+                model_path = model if model.startswith("models/") else f"models/{model}"
+                url = f"{base_url}/{model_path}:generateContent?key={api_key}"
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+                    "generationConfig": {
+                        "temperature": 0.9,
+                        "maxOutputTokens": 90,
+                    },
+                }
+                resp = await client.post(url, json=payload)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                data = resp.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    if parts and parts[0].get("text"):
+                        return parts[0]["text"].strip()
+            except Exception as e:
+                last_err = e
+                continue
+    if last_err:
+        raise last_err
+    return ""
 
 
 async def fetch_groq_reply(prompt_text: str, system_prompt: str, api_key: str) -> str:
@@ -125,55 +178,6 @@ async def fetch_groq_reply(prompt_text: str, system_prompt: str, api_key: str) -
     return ""
 
 
-async def fetch_gemini_reply(prompt_text: str, system_prompt: str, api_key: str) -> str:
-    base_url = "https://generativelanguage.googleapis.com/v1beta"
-    models = ["models/gemini-2.5-flash", "models/gemini-2.5-flash-lite"]
-    last_err = None
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        # Auto-discover active generateContent models on this API key
-        try:
-            list_resp = await client.get(f"{base_url}/models?key={api_key}")
-            if list_resp.status_code == 200:
-                discovered = []
-                for m in list_resp.json().get("models", []):
-                    name = m.get("name", "")
-                    methods = m.get("supportedGenerationMethods", [])
-                    if "generateContent" in methods and "flash" in name.lower() and "embedding" not in name.lower():
-                        discovered.append(name)
-                if discovered:
-                    models = discovered[:5]
-        except Exception:
-            pass
-
-        for model in models:
-            try:
-                model_path = model if model.startswith("models/") else f"models/{model}"
-                url = f"{base_url}/{model_path}:generateContent?key={api_key}"
-                payload = {
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
-                    "generationConfig": {
-                        "temperature": 0.9,
-                        "maxOutputTokens": 90,
-                    },
-                }
-                resp = await client.post(url, json=payload)
-                if resp.status_code != 200:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                data = resp.json()
-                candidates = data.get("candidates", [])
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    if parts and parts[0].get("text"):
-                        return parts[0]["text"].strip()
-            except Exception as e:
-                last_err = e
-                continue
-    if last_err:
-        raise last_err
-    return ""
-
-
 async def generate_human_ai_reply(
     history: List[str],
     sender_name: str,
@@ -194,19 +198,10 @@ async def generate_human_ai_reply(
         f"{bot_name} bankar ek natural chhota reply likho:"
     )
 
-    groq_key = get_clean_groq_key()
     gemini_key = get_clean_gemini_key()
+    groq_key = get_clean_groq_key()
 
-    if groq_key:
-        try:
-            ans = await fetch_groq_reply(prompt_text, system_prompt, groq_key)
-            if ans:
-                LAST_AI_ERROR = ""
-                return ans
-        except Exception as e:
-            LAST_AI_ERROR = f"Groq Error: {e}"
-            logger.error(LAST_AI_ERROR)
-
+    # 1. Try Gemini 3.5 Flash-Lite first
     if gemini_key:
         try:
             ans = await fetch_gemini_reply(prompt_text, system_prompt, gemini_key)
@@ -215,6 +210,17 @@ async def generate_human_ai_reply(
                 return ans
         except Exception as e:
             LAST_AI_ERROR = f"Gemini Error: {e}"
+            logger.error(LAST_AI_ERROR)
+
+    # 2. Fallback to Groq if Gemini fails
+    if groq_key:
+        try:
+            ans = await fetch_groq_reply(prompt_text, system_prompt, groq_key)
+            if ans:
+                LAST_AI_ERROR = ""
+                return ans
+        except Exception as e:
+            LAST_AI_ERROR = f"Groq Error: {e}"
             logger.error(LAST_AI_ERROR)
 
     if not groq_key and not gemini_key:
