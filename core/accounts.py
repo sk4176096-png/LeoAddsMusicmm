@@ -10,7 +10,7 @@ except ImportError:
 
 
 class Database:
-    """Manages Multiple Telegram IDs, Sessions, Allowed Groups, and Settings."""
+    """Manages Multiple Telegram IDs, Sessions, Allowed Groups, Chat History, and Settings."""
 
     def __init__(self, json_path: str = "data.json"):
         self.json_path = json_path
@@ -22,6 +22,7 @@ class Database:
             self.sessions_col = self.db["sessions"]
             self.groups_col = self.db["allowed_groups"]
             self.settings_col = self.db["settings"]
+            self.chat_history_col = self.db["chat_history"]
         else:
             self._ensure_json()
 
@@ -32,6 +33,7 @@ class Database:
                     {
                         "sessions": [],
                         "allowed_groups": [],
+                        "chat_history": {},
                         "settings": {"auto_chat": config.AUTO_CHAT_DEFAULT},
                     },
                     f,
@@ -44,6 +46,8 @@ class Database:
             data = json.load(f)
         if "settings" not in data:
             data["settings"] = {"auto_chat": config.AUTO_CHAT_DEFAULT}
+        if "chat_history" not in data:
+            data["chat_history"] = {}
         return data
 
     def _write_json(self, data: Dict[str, Any]):
@@ -69,6 +73,42 @@ class Database:
             data = self._read_json()
             data["settings"]["auto_chat"] = enabled
             self._write_json(data)
+
+    # ---------------- CHAT HISTORY RECORDING ---------------- #
+
+    async def append_chat_message(self, chat_id: int, line: str, max_len: int = 20) -> List[str]:
+        """Records every group message permanently in MongoDB/JSON so AI remembers context across restarts."""
+        if self.use_mongo:
+            await self.chat_history_col.update_one(
+                {"chat_id": chat_id},
+                {
+                    "$push": {
+                        "messages": {
+                            "$each": [line],
+                            "$slice": -max_len,
+                        }
+                    }
+                },
+                upsert=True,
+            )
+            doc = await self.chat_history_col.find_one({"chat_id": chat_id}, {"_id": 0, "messages": 1})
+            return doc.get("messages", []) if doc else [line]
+
+        data = self._read_json()
+        key = str(chat_id)
+        msgs = data["chat_history"].get(key, [])
+        msgs.append(line)
+        data["chat_history"][key] = msgs[-max_len:]
+        self._write_json(data)
+        return data["chat_history"][key]
+
+    async def get_chat_history(self, chat_id: int, limit: int = 12) -> List[str]:
+        if self.use_mongo:
+            doc = await self.chat_history_col.find_one({"chat_id": chat_id}, {"_id": 0, "messages": 1})
+            msgs = doc.get("messages", []) if doc else []
+            return msgs[-limit:]
+        msgs = self._read_json()["chat_history"].get(str(chat_id), [])
+        return msgs[-limit:]
 
     # ---------------- SESSIONS / ACCOUNTS ---------------- #
 
