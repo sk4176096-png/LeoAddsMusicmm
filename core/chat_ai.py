@@ -50,11 +50,11 @@ def get_ai_engine_status() -> str:
     groq_ok = bool(get_clean_groq_key())
     gemini_ok = bool(get_clean_gemini_key())
     if groq_ok and gemini_ok:
-        return "Groq + Gemini 3.8 Real AI"
+        return "Groq + Gemini 3.5 Flash-Lite Real AI"
     if groq_ok:
         return "Groq Llama 3.3 Real AI"
     if gemini_ok:
-        return "Gemini 3.8 Flash Real AI"
+        return "Gemini 3.5 Flash-Lite Real AI"
     return "No AI Key Set!"
 
 
@@ -114,7 +114,7 @@ async def fetch_groq_reply(prompt_text: str, system_prompt: str, api_key: str) -
 
 
 async def fetch_gemini_reply(prompt_text: str, system_prompt: str, api_key: str) -> str:
-    models = ["gemini-3.8-flash", "gemini-3-flash", "gemini-2.5-flash"]
+    models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3-flash"]
     last_err = None
     async with httpx.AsyncClient(timeout=15.0) as client:
         for model in models:
